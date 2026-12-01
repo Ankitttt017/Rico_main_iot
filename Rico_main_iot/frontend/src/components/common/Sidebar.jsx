@@ -6,6 +6,7 @@ import {
   Bell,
   Building,
   Building2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -42,7 +43,16 @@ const navSections = [
       { label: "Real Time Monitor", to: "/plc-monitor", icon: Activity, badge: { text: "Live", type: "green" }, permission: "plc:view" },
       { label: "Downtime Tracker", to: "/downtime-tracker", icon: AlertTriangle, permission: "downtime:view" },
       { label: "My Report", to: "/plc-report", icon: FileText, permission: "reports:view" },
-      { label: "Traceability", href: "http://192.168.100.136:9090", icon: Map, permission: "traceability:view", external: true },
+      {
+        label: "Traceability",
+        icon: Map,
+        permission: "traceability:view",
+        childrenTitle: "Lines",
+        children: [
+          { label: "OIL PAN K-12", href: "http://192.168.100.136:9090" },
+          { label: "BMW GEN-6", href: "http://192.168.119.254:3000" },
+        ],
+      },
       { label: "Live Machine View", href: "http://192.168.100.136:3000", icon: Video, permission: "camera:view", external: true },
     ],
   },
@@ -158,6 +168,62 @@ function NavItem({ item, badge, collapsed }) {
   );
 }
 
+// Menu item that opens a list of external links (e.g. Traceability -> Lines -> one link per line).
+function NavGroup({ item, collapsed }) {
+  const { setMobileOpen } = useSidebar();
+  const [open, setOpen] = useState(false);
+  const Icon = item.icon;
+
+  return (
+    <div>
+      <button
+        type="button"
+        title={collapsed ? item.label : ""}
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+        className={`group relative flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors ${
+          collapsed ? "justify-center" : ""
+        } ${open ? "bg-gray-100 text-gray-800" : "text-gray-600 hover:bg-gray-100"}`}
+      >
+        <Icon size={18} className="shrink-0 text-gray-500" strokeWidth={1.8} />
+        {!collapsed && (
+          <>
+            <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
+            <ChevronDown size={16} className={`shrink-0 text-gray-400 transition-transform ${open ? "rotate-180" : ""}`} />
+          </>
+        )}
+        {collapsed && (
+          <span className="pointer-events-none absolute left-full z-50 ml-2 whitespace-nowrap rounded-md bg-gray-900 px-2.5 py-1.5 text-xs font-semibold text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+            {item.label}
+          </span>
+        )}
+      </button>
+
+      {open && !collapsed && (
+        <div className="ml-5 mt-0.5 border-l border-gray-200 pl-2">
+          {item.childrenTitle && (
+            <p className="px-3 pb-1 pt-1.5 text-[10px] font-semibold uppercase tracking-widest text-gray-400">
+              {item.childrenTitle}
+            </p>
+          )}
+          {item.children.map((child) => (
+            <a
+              key={child.label}
+              href={child.href}
+              target="_blank"
+              rel="noreferrer"
+              onClick={() => setMobileOpen(false)}
+              className="block truncate rounded-lg px-3 py-1.5 text-sm text-gray-600 transition-colors hover:bg-gray-100"
+            >
+              {child.label}
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function Sidebar({ currentUser }) {
   const { collapsed, setCollapsed, mobileOpen, setMobileOpen, hovered, setHovered } = useSidebar();
   const [counts, setCounts] = useState({ lines: 25, machines: 1012, parts: 1129, workstations: 25 });
@@ -238,6 +304,7 @@ export default function Sidebar({ currentUser }) {
               )}
               <div className="space-y-0.5">
                 {section.items.map((item) => {
+                  if (item.children) return <NavGroup key={item.label} item={item} collapsed={visualCollapsed} />;
                   const badge = item.badge || (item.badgeKey ? { text: counts[item.badgeKey], type: item.badgeType || "gray" } : null);
                   return <NavItem key={item.label} item={item} badge={badge} collapsed={visualCollapsed} />;
                 })}
