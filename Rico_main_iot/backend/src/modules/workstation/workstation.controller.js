@@ -140,36 +140,62 @@ async function findMachineContext({ machine_key, plc_ip, machine_id }) {
   return rows[0] || {};
 }
 
+// WHERE part for "rows of this machine": only the keys we actually have, written as plain
+// column = value so SQL Server can use an index on machine_key / plc_ip.
+function machineFilter(machineKey, plcIp) {
+  const parts = [];
+  const params = [];
+  if (machineKey) { parts.push("machine_key = ?"); params.push(machineKey); }
+  if (plcIp) { parts.push("plc_ip = ?"); params.push(plcIp); }
+  return { sql: `(${parts.join(" OR ")})`, params };
+}
+
 async function getLatestReading(machineKey, plcIp) {
-  const { rows } = await db.query(
-    `SELECT TOP 1 *
+  const filter = machineFilter(machineKey, plcIp);
+  // Find the newest row by id first (narrow sort, no raw_readings_json), then load that one row.
+  const { rows: idRows } = await db.query(
+    `SELECT TOP 1 id
      FROM ${PLC_TABLE}
-     WHERE (? IS NOT NULL AND machine_key = ?)
-        OR (? IS NOT NULL AND plc_ip = ?)
+     WHERE ${filter.sql}
      ORDER BY COALESCE(shot_datetime, recorded_at, created_at) DESC, id DESC`,
-    [machineKey, machineKey, plcIp, plcIp]
+    filter.params
   );
+  if (!idRows[0]) return null;
+  const { rows } = await db.query(`SELECT * FROM ${PLC_TABLE} WHERE id = ?`, [idRows[0].id]);
   return rows[0] || null;
 }
 
-async function countSlot({ machineKey, plcIp, start, end }) {
+// All hourly slots of the shift in ONE query (was one query per slot).
+// slot_idx = whole hours since shift start, so 06:00-06:59 -> 0 ... 14:00-14:29 -> 8.
+async function countSlots({ machineKey, plcIp, slots }) {
+  const filter = machineFilter(machineKey, plcIp);
+  const shiftStart = slots[0].start;
+  const shiftEnd = slots[slots.length - 1].end;
   const { rows } = await db.query(
     `SELECT
+       slot_idx,
        COUNT(DISTINCT COALESCE(CAST(shot_number AS NVARCHAR(50)), CAST(id AS NVARCHAR(50)))) AS actual,
        MIN(TRY_CONVERT(INT, ng_counter)) AS ng_min,
        MAX(TRY_CONVERT(INT, ng_counter)) AS ng_max
-     FROM ${PLC_TABLE}
-     WHERE ((? IS NOT NULL AND machine_key = ?) OR (? IS NOT NULL AND plc_ip = ?))
-       AND COALESCE(shot_datetime, recorded_at, created_at) >= ?
-       AND COALESCE(shot_datetime, recorded_at, created_at) < ?`,
-    [machineKey, machineKey, plcIp, plcIp, start, end]
+     FROM (
+       SELECT id, shot_number, ng_counter,
+              DATEDIFF(minute, CAST(? AS DATETIME2(0)), COALESCE(shot_datetime, recorded_at, created_at)) / 60 AS slot_idx
+       FROM ${PLC_TABLE}
+       WHERE ${filter.sql}
+         AND COALESCE(shot_datetime, recorded_at, created_at) >= ?
+         AND COALESCE(shot_datetime, recorded_at, created_at) < ?
+     ) shots
+     GROUP BY slot_idx`,
+    [shiftStart, ...filter.params, shiftStart, shiftEnd]
   );
-  const row = rows[0] || {};
-  const rejection = Math.max(0, Number(row.ng_max || 0) - Number(row.ng_min || 0));
-  return {
-    actual: Number(row.actual || 0),
-    rejection,
-  };
+  const bySlot = new Map(rows.map((row) => [Number(row.slot_idx), row]));
+  return slots.map((_, index) => {
+    const row = bySlot.get(index) || {};
+    return {
+      actual: Number(row.actual || 0),
+      rejection: Math.max(0, Number(row.ng_max || 0) - Number(row.ng_min || 0)),
+    };
+  });
 }
 
 async function getDowntimeTotals({ machineKey, plcIp, shiftStart, shiftEnd }) {
@@ -187,103 +213,129 @@ async function getDowntimeTotals({ machineKey, plcIp, shiftStart, shiftEnd }) {
   return rows[0] || {};
 }
 
+// Many Operator View screens poll the same machines. Results are shared for a short time and
+// identical requests that arrive while one is being built wait for that one instead of
+// running their own queries.
+const SUMMARY_CACHE_TTL_MS = Number(process.env.WORKSTATION_SUMMARY_CACHE_MS || 20000);
+const summaryCache = new Map();
+
+function clearSummaryCache() {
+  summaryCache.clear();
+}
+
 async function getWorkstationSummary(req, res) {
   try {
-    await ensureSchema();
     const input = {
       machine_key: cleanText(req.query.machine_key),
       plc_ip: cleanText(req.query.plc_ip || req.query.ip),
       machine_id: cleanText(req.query.machine_id),
     };
     const shiftDate = dateOnly(req.query.date || new Date());
-    const context = await findMachineContext(input);
-    const machineKey = context.machine_key || input.machine_key || input.plc_ip;
-    const plcIp = context.plc_ip || input.plc_ip;
-    if (!machineKey && !plcIp) {
-      return res.status(400).json({ success: false, message: "machine_key or plc_ip is required." });
-    }
-
-    const latest = await getLatestReading(machineKey, plcIp);
-    const cycleTarget = Number(context.cycle_time_sec || latest?.target_cycle_time || latest?.standard_cycle_time || 72);
-    const targetPerHour = cycleTarget > 0 ? Math.floor(3600 / cycleTarget) : 0;
-    const slots = buildSlots(shiftDate);
-    const hourly = [];
-    for (const slot of slots) {
-      const counts = await countSlot({ machineKey, plcIp, start: slot.start, end: slot.end });
-      const target = Math.round(targetPerHour * (slot.minutes / 60));
-      hourly.push({
-        slot: slot.label,
-        target,
-        actual: counts.actual,
-        rejection: counts.rejection,
-        efficiency_percent: target ? percent((counts.actual / target) * 100) : 0,
+    const cacheKey = [input.machine_key, input.plc_ip, input.machine_id, shiftDate].join("|");
+    const now = Date.now();
+    let entry = summaryCache.get(cacheKey);
+    if (!entry || now - entry.at > SUMMARY_CACHE_TTL_MS) {
+      entry = { at: now, promise: buildWorkstationSummary(input, shiftDate) };
+      summaryCache.set(cacheKey, entry);
+      // A failed build must not be served from the cache.
+      entry.promise.catch(() => {
+        if (summaryCache.get(cacheKey) === entry) summaryCache.delete(cacheKey);
       });
     }
-
-    const totals = hourly.reduce((acc, row) => ({
-      target: acc.target + row.target,
-      actual: acc.actual + row.actual,
-      rejection: acc.rejection + row.rejection,
-    }), { target: 0, actual: 0, rejection: 0 });
-    const shiftStart = slots[0].start;
-    const shiftEnd = slots[slots.length - 1].end;
-    const downtime = await getDowntimeTotals({ machineKey, plcIp, shiftStart, shiftEnd });
-    const cycleActual = Number(latest?.cycle_time || 0);
-    const productionSeconds = totals.actual * (cycleActual || cycleTarget || 0);
-    const downtimeSeconds = Number(downtime.downtime_sec || 0);
-    const shiftElapsedSeconds = Math.max(1, Math.min(
-      (new Date(`${shiftDate}T14:30:00`).getTime() - new Date(`${shiftDate}T06:00:00`).getTime()) / 1000,
-      (Date.now() - new Date(`${shiftDate}T06:00:00`).getTime()) / 1000
-    ));
-    const idleSeconds = Math.max(0, shiftElapsedSeconds - productionSeconds - downtimeSeconds);
+    const summary = await entry.promise;
+    if (summary.error) return res.status(400).json({ success: false, message: summary.error });
 
     res.json({
       success: true,
       data: {
-        machine: {
-          machine_id: context.machine_id || null,
-          machine_key: machineKey,
-          machine_name: context.machine_name || latest?.machine_name || machineKey,
-          plc_ip: plcIp,
-          line_id: context.line_id || null,
-        },
-        operator: {
-          name: cleanText(req.query.operator_name) || null,
-        },
-        part: {
-          part_code: context.part_code || latest?.part_name || null,
-          part_name: context.part_name || latest?.part_name || null,
-          cycle_time_sec: cycleTarget,
-          target_per_hour: targetPerHour,
-          die_no: cleanText(req.query.die_no) || null,
-        },
-        live: {
-          shot_number: latest?.shot_number ?? null,
-          cycle_time: cycleActual || null,
-          minor_stoppage: latest?.minor_stoppage ?? null,
-          shot_datetime: latest?.shot_datetime || latest?.recorded_at || null,
-          ok_count: latest?.ok_shot ?? null,
-          ng_count: latest?.ng_counter ?? null,
-        },
-        kpi: {
-          mu_percent: percent((productionSeconds / Math.max(1, shiftElapsedSeconds - downtimeSeconds)) * 100),
-          pu_percent: percent(totals.target ? (totals.actual / totals.target) * 100 : 0),
-          average_efficiency: percent(totals.target ? (totals.actual / totals.target) * 100 : 0),
-          downtime: secondsToHHMM(downtimeSeconds),
-          idle: secondsToHHMM(idleSeconds),
-          load_unload_time: "00:00",
-          line_stop: "00:00",
-          emergency_stop: "00:00",
-          open_downtime_count: Number(downtime.open_count || 0),
-        },
-        hourly,
-        totals,
-        downtimeReasons: DOWNTIME_REASONS,
+        ...summary,
+        operator: { name: cleanText(req.query.operator_name) || null },
+        part: { ...summary.part, die_no: cleanText(req.query.die_no) || null },
       },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: "Unable to load workstation summary.", error: error.message });
   }
+}
+
+async function buildWorkstationSummary(input, shiftDate) {
+  await ensureSchema();
+  const context = await findMachineContext(input);
+  const machineKey = context.machine_key || input.machine_key || input.plc_ip;
+  const plcIp = context.plc_ip || input.plc_ip;
+  if (!machineKey && !plcIp) return { error: "machine_key or plc_ip is required." };
+
+  const latest = await getLatestReading(machineKey, plcIp);
+  const cycleTarget = Number(context.cycle_time_sec || latest?.target_cycle_time || latest?.standard_cycle_time || 72);
+  const targetPerHour = cycleTarget > 0 ? Math.floor(3600 / cycleTarget) : 0;
+  const slots = buildSlots(shiftDate);
+  const slotCounts = await countSlots({ machineKey, plcIp, slots });
+  const hourly = slots.map((slot, index) => {
+    const counts = slotCounts[index];
+    const target = Math.round(targetPerHour * (slot.minutes / 60));
+    return {
+      slot: slot.label,
+      target,
+      actual: counts.actual,
+      rejection: counts.rejection,
+      efficiency_percent: target ? percent((counts.actual / target) * 100) : 0,
+    };
+  });
+
+  const totals = hourly.reduce((acc, row) => ({
+    target: acc.target + row.target,
+    actual: acc.actual + row.actual,
+    rejection: acc.rejection + row.rejection,
+  }), { target: 0, actual: 0, rejection: 0 });
+  const shiftStart = slots[0].start;
+  const shiftEnd = slots[slots.length - 1].end;
+  const downtime = await getDowntimeTotals({ machineKey, plcIp, shiftStart, shiftEnd });
+  const cycleActual = Number(latest?.cycle_time || 0);
+  const productionSeconds = totals.actual * (cycleActual || cycleTarget || 0);
+  const downtimeSeconds = Number(downtime.downtime_sec || 0);
+  const shiftElapsedSeconds = Math.max(1, Math.min(
+    (new Date(`${shiftDate}T14:30:00`).getTime() - new Date(`${shiftDate}T06:00:00`).getTime()) / 1000,
+    (Date.now() - new Date(`${shiftDate}T06:00:00`).getTime()) / 1000
+  ));
+  const idleSeconds = Math.max(0, shiftElapsedSeconds - productionSeconds - downtimeSeconds);
+
+  return {
+    machine: {
+      machine_id: context.machine_id || null,
+      machine_key: machineKey,
+      machine_name: context.machine_name || latest?.machine_name || machineKey,
+      plc_ip: plcIp,
+      line_id: context.line_id || null,
+    },
+    part: {
+      part_code: context.part_code || latest?.part_name || null,
+      part_name: context.part_name || latest?.part_name || null,
+      cycle_time_sec: cycleTarget,
+      target_per_hour: targetPerHour,
+    },
+    live: {
+      shot_number: latest?.shot_number ?? null,
+      cycle_time: cycleActual || null,
+      minor_stoppage: latest?.minor_stoppage ?? null,
+      shot_datetime: latest?.shot_datetime || latest?.recorded_at || null,
+      ok_count: latest?.ok_shot ?? null,
+      ng_count: latest?.ng_counter ?? null,
+    },
+    kpi: {
+      mu_percent: percent((productionSeconds / Math.max(1, shiftElapsedSeconds - downtimeSeconds)) * 100),
+      pu_percent: percent(totals.target ? (totals.actual / totals.target) * 100 : 0),
+      average_efficiency: percent(totals.target ? (totals.actual / totals.target) * 100 : 0),
+      downtime: secondsToHHMM(downtimeSeconds),
+      idle: secondsToHHMM(idleSeconds),
+      load_unload_time: "00:00",
+      line_stop: "00:00",
+      emergency_stop: "00:00",
+      open_downtime_count: Number(downtime.open_count || 0),
+    },
+    hourly,
+    totals,
+    downtimeReasons: DOWNTIME_REASONS,
+  };
 }
 
 async function listDowntimeEvents(req, res) {
@@ -331,6 +383,7 @@ async function createDowntimeEvent(req, res) {
         cleanText(req.body.started_at),
       ]
     );
+    clearSummaryCache();
     res.status(201).json({ success: true, data: rows[0] });
   } catch (error) {
     res.status(500).json({ success: false, message: "Unable to declare downtime.", error: error.message });
@@ -350,6 +403,7 @@ async function closeDowntimeEvent(req, res) {
       [cleanText(req.body.ended_at), cleanText(req.body.remarks), req.params.id]
     );
     if (!rows.length) return res.status(404).json({ success: false, message: "Downtime event not found." });
+    clearSummaryCache();
     res.json({ success: true, data: rows[0] });
   } catch (error) {
     res.status(500).json({ success: false, message: "Unable to close downtime.", error: error.message });
