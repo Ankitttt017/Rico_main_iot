@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { getDisplayLabel, getReadingValue } from "../utils/plcFormatters";
 
 export function Spark({ data, color = "#22d3ee" }) {
@@ -74,6 +75,68 @@ export const STATUS_CFG = {
   complete: { label: "Cycle Complete", cls: "status-running", iconType: "running" },
   stopped: { label: "Stopped", cls: "status-stopped", iconType: "stopped" },
 };
+
+// Overall light for a QUAD machine from the server's quadHealth: red when QUAD is offline or
+// keeps sending BAD (null) shots, amber after one BAD shot, green otherwise.
+export function getQuadHealthTone(health) {
+  if (!health) return "unknown";
+  if (health.link !== "ONLINE" || health.data === "BAD") return "red";
+  if (health.data === "WARN") return "amber";
+  return "green";
+}
+
+export const QUAD_TONE_ICON = { green: "🟢", amber: "🟡", red: "🔴", unknown: "⚪" };
+
+function formatAgo(iso, now) {
+  if (!iso) return "-";
+  const seconds = Math.max(0, Math.round((now - new Date(iso).getTime()) / 1000));
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  const hours = Math.floor(seconds / 3600);
+  return hours < 24 ? `${hours}h ${Math.floor((seconds % 3600) / 60)}m ago` : `${Math.floor(hours / 24)}d ago`;
+}
+
+const QUAD_DATA_TEXT = {
+  GOOD: "Data GOOD",
+  WARN: "1 BAD shot",
+  BAD: "Data BAD (null values)",
+  NO_DATA: "No shot yet",
+};
+
+// Heartbeat strip for a QUAD machine: QUAD link + shot data quality.
+// The link light blinks while QUAD is online; it pulses again on every new shot.
+export function QuadHeartbeat({ health }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  if (!health) {
+    return <div className="quad-heartbeat"><span className="qh-item"><span className="qh-dot unknown" />QUAD status unknown</span></div>;
+  }
+
+  const linkTone = health.link === "ONLINE" ? "green" : "red";
+  const dataTone = health.data === "BAD" ? "red" : health.data === "WARN" ? "amber" : health.data === "GOOD" ? "green" : "unknown";
+  const dataTitle = health.data === "BAD" || health.data === "WARN"
+    ? `${health.consecutiveBad} BAD shot(s) in a row, ${health.lastBadPointCount} PLC value(s) missing. Last GOOD shot: ${formatAgo(health.lastGoodShotAt, now)}`
+    : `Last shot: ${formatAgo(health.lastShotAt, now)}`;
+
+  return (
+    <div className="quad-heartbeat">
+      <span className="qh-item" title={`QUAD ${health.link.toLowerCase()} since ${formatAgo(health.linkChangedAt, now)}`}>
+        <span key={health.lastShotAt || "none"} className={`qh-dot ${linkTone} ${linkTone === "green" ? "blink" : ""}`} />
+        QUAD {health.link === "ONLINE" ? "Online" : "Offline"}
+      </span>
+      <span className="qh-item" title={dataTitle}>
+        <span className={`qh-dot ${dataTone}`} />
+        {QUAD_DATA_TEXT[health.data] || health.data}
+        {health.data === "BAD" ? ` x${health.consecutiveBad}` : ""}
+      </span>
+      <span className="qh-item qh-muted">Last shot {formatAgo(health.lastShotAt, now)}</span>
+    </div>
+  );
+}
 
 export function formatValue(value, fallback = "-") {
   if (value === null || value === undefined) return fallback;

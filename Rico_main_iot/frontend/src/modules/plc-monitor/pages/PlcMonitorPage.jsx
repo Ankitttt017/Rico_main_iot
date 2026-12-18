@@ -8,7 +8,7 @@ import { getAuthToken } from "../../../services/authToken";
 import { DEFAULT_MACHINES, MACHINE_NAMES, PLC_LATEST_POLL_MS, getMachineKey, mergeMachineList, sortMachinesBySeries } from "../constants";
 import PlcMonitorStyles from "../components/PlcMonitorStyles";
 import PlcReportModal from "../components/PlcReportModal";
-import { CycleRunIcon, MetricTile, STATUS_CFG, ValueCard } from "../components/PlcWidgets";
+import { CycleRunIcon, MetricTile, QUAD_TONE_ICON, QuadHeartbeat, STATUS_CFG, ValueCard, getQuadHealthTone } from "../components/PlcWidgets";
 import {
   buildProductionDateFromRow,
   buildShotDateFromRow,
@@ -454,6 +454,9 @@ function PLCDashboard() {
   const [activeGroup, setActiveGroup] = useState(null);
   const [machines, setMachines] = useState(DEFAULT_MACHINES);
   const [machineStatuses, setMachineStatuses] = useState({});
+  // QUAD heartbeat per machine key, only from the live socket (the latest-reading poll does
+  // not carry it and would otherwise wipe it).
+  const [quadHealthByKey, setQuadHealthByKey] = useState({});
   const [monitoringRunning, setMonitoringRunning] = useState(true);
   const [plcConfig, setPlcConfig] = useState({});
   const [draftConfig, setDraftConfig] = useState({ ip: "", port: "" });
@@ -620,7 +623,24 @@ function PLCDashboard() {
         });
         setMetaByIp(prev => ({ ...prev, ...nextMetaByKey }));
         setHistoryByIp(prev => ({ ...prev, ...nextHistoryByKey }));
-        setMachineStatuses(prev => ({ ...prev, ...nextStatusByKey }));
+        setMachineStatuses(prev => {
+          const merged = { ...prev };
+          Object.entries(nextStatusByKey).forEach(([statusKey, nextStatus]) => {
+            const previous = prev[statusKey] || {};
+            // The DB poll knows nothing about QUAD; keep the live socket's QUAD fields, or a
+            // QUAD machine looks like a direct-PLC machine until the next socket update.
+            merged[statusKey] = previous.dataSource === "QUAD"
+              ? {
+                ...nextStatus,
+                dataSource: previous.dataSource,
+                quadMachineId: previous.quadMachineId,
+                quadState: previous.quadState,
+                connected: previous.connected,
+              }
+              : nextStatus;
+          });
+          return merged;
+        });
 
         const selectedRow = rows.find((item) =>
           (item.machine_key || item.plc_ip) === selectedAtPoll ||
@@ -812,6 +832,17 @@ function PLCDashboard() {
         });
         return next;
       });
+      setQuadHealthByKey(prev => {
+        let changed = false;
+        const next = { ...prev };
+        list.forEach((item) => {
+          if (!item?.quadHealth) return;
+          next[getMachineKey(item)] = item.quadHealth;
+          if (item.ip) next[item.ip] = item.quadHealth;
+          changed = true;
+        });
+        return changed ? next : prev;
+      });
     });
 
     socket.on("plc_data", ({ timestamp, observedAt, liveOnly = false, cycleTime, readings: r = {}, config, machineType, partName: nextPartName, shotTime: nextShotTime }) => {
@@ -998,7 +1029,8 @@ function PLCDashboard() {
   const selectedMachine = machines.find((machine) => getMachineKey(machine) === selectedMachineKey || machine.ip === plcConfig.ip);
   const selectedMachineStatus = machineStatuses[selectedMachineKey] || machineStatuses[plcConfig.ip] || {};
   const selectedMachineOnline = Boolean(selectedMachineStatus.connected);
-  const selectedIsQuad = selectedMachineStatus.dataSource === "QUAD";
+  const selectedQuadHealth = quadHealthByKey[selectedMachineKey] || quadHealthByKey[plcConfig.ip] || null;
+  const selectedIsQuad = selectedMachineStatus.dataSource === "QUAD" || Boolean(selectedQuadHealth);
 
   let effectiveStatusKey = "idle";
   if (selectedIsQuad) {
@@ -1220,9 +1252,10 @@ function PLCDashboard() {
                     {visibleMachines.map(machine => {
                       const key = getMachineKey(machine);
                       const label = machine.name || MACHINE_NAMES[machine.ip] || machine.ip;
+                      const quadHealth = quadHealthByKey[key] || quadHealthByKey[machine.ip];
                       return (
                         <option key={key} value={key}>
-                          {label}
+                          {quadHealth ? `${QUAD_TONE_ICON[getQuadHealthTone(quadHealth)]} ` : ""}{label}
                         </option>
                       );
                     })}
@@ -1263,6 +1296,7 @@ function PLCDashboard() {
               <div className="state-sub">
                 {machineName} | {effectiveStatusKey === "running" ? "RUNNING" : effectiveStatusKey === "stopped" ? "STOPPED" : "WAITING FOR CYCLE"}
               </div>
+              {selectedIsQuad && <QuadHeartbeat health={selectedQuadHealth} />}
             </div>
 
             {overviewItems.map(({ name, label, unit, value, tone }, index) => (

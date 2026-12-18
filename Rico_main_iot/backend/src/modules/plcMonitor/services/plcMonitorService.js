@@ -3835,11 +3835,57 @@ function startPlcMonitor(io) {
   const quadRecentEvents = new Map();
   const QUAD_RECENT_EVENT_LIMIT = 5000;
   const quadSkipLogged = new Set();
+  // Dashboard heartbeat per QUAD machine: when the link status last changed and how good the
+  // live shots are. Shots can keep arriving while every value is null (PLC answering with an
+  // empty payload, 11 and 14 Dec 2026), so link "online" alone does not mean data is fine.
+  const quadLinkChangedAt = new Map();
+  const quadDataHealth = new Map();
+  const QUAD_BAD_ALERT_SHOTS = 2;
 
   const getQuadState = (machineKey) => {
     if (quadGatewayOnline.get(machineKey) !== true) return "OFFLINE";
     const lastShotAt = quadLastShotAt.get(machineKey) || 0;
     return Date.now() - lastShotAt <= QUAD_RUNNING_WINDOW_MS ? "RUNNING" : "IDLE";
+  };
+
+  // GOOD: last live shot read fine. WARN: one BAD shot. BAD: QUAD_BAD_ALERT_SHOTS or more BAD
+  // shots in a row. NO_DATA: no live shot since the server started.
+  const getQuadHealth = (machineKey) => {
+    const data = quadDataHealth.get(machineKey) || null;
+    const consecutiveBad = data?.consecutiveBad || 0;
+    let dataState = "NO_DATA";
+    if (data?.lastShotAt) {
+      dataState = consecutiveBad >= QUAD_BAD_ALERT_SHOTS ? "BAD" : consecutiveBad > 0 ? "WARN" : "GOOD";
+    }
+    const toIso = (ms) => (ms ? new Date(ms).toISOString() : null);
+    return {
+      link: quadGatewayOnline.get(machineKey) === true ? "ONLINE" : "OFFLINE",
+      linkChangedAt: toIso(quadLinkChangedAt.get(machineKey)),
+      data: dataState,
+      consecutiveBad,
+      lastShotAt: toIso(data?.lastShotAt),
+      lastGoodShotAt: toIso(data?.lastGoodShotAt),
+      lastBadPointCount: data?.lastBadPointCount || 0,
+    };
+  };
+
+  const trackQuadShotQuality = (machine, telemetry) => {
+    const machineKey = getCanonicalMachineKey(machine);
+    const previous = quadDataHealth.get(machineKey) || { consecutiveBad: 0, lastGoodShotAt: null };
+    const shotAt = telemetry.acquiredAt ? telemetry.acquiredAt.getTime() : Date.now();
+    const isBad = telemetry.quality === "BAD";
+    const consecutiveBad = isBad ? previous.consecutiveBad + 1 : 0;
+    quadDataHealth.set(machineKey, {
+      lastShotAt: shotAt,
+      lastGoodShotAt: isBad ? previous.lastGoodShotAt : shotAt,
+      consecutiveBad,
+      lastBadPointCount: telemetry.badPointCount || 0,
+    });
+    if (consecutiveBad === QUAD_BAD_ALERT_SHOTS) {
+      console.warn(`[QUAD] ${machine.name || machineKey}: ${consecutiveBad} BAD shots in a row (PLC values missing).`);
+    } else if (!isBad && previous.consecutiveBad >= QUAD_BAD_ALERT_SHOTS) {
+      console.log(`[QUAD] ${machine.name || machineKey}: GOOD shot again after ${previous.consecutiveBad} BAD shots.`);
+    }
   };
 
   const applyQuadMachineState = (machine, patch = {}) => {
@@ -3853,6 +3899,7 @@ function startPlcMonitor(io) {
       dataSource: "QUAD",
       quadMachineId: getQuadMachineId(machine),
       quadState,
+      quadHealth: getQuadHealth(machineKey),
       connected: quadGatewayOnline.get(machineKey) === true,
       error: null,
       shotStatus: quadState === "OFFLINE"
@@ -3942,6 +3989,8 @@ function startPlcMonitor(io) {
     const plantEnvironment = isLive ? await getPlantEnvironmentReadings() : {};
     const built = buildUbeReadingsFromQuad(machine, telemetry, { plantEnvironment });
     if (isLive && !quadEmittedEvents.has(telemetry.eventUuid)) {
+      // Only live shots move the heartbeat: an old backlog shot says nothing about now.
+      trackQuadShotQuality(machine, telemetry);
       emitQuadShot(machine, built, telemetry);
       rememberQuadEvent(telemetry.eventUuid, true, quadEmittedEvents);
     }
@@ -3968,6 +4017,9 @@ function startPlcMonitor(io) {
     const machineKey = getCanonicalMachineKey(machine);
     const wasOnline = quadGatewayOnline.get(machineKey) === true;
     quadGatewayOnline.set(machineKey, status.online);
+    if (wasOnline !== status.online || !quadLinkChangedAt.has(machineKey)) {
+      quadLinkChangedAt.set(machineKey, Date.now());
+    }
     applyQuadMachineState(machine);
     if (wasOnline !== status.online) {
       recordConnectionChange(machine, status.online, status.online ? "" : "QUAD gateway offline").catch(() => { });
@@ -5763,8 +5815,22 @@ function startPlcMonitor(io) {
       machines: Array.from(machineState.values()),
       pendingUbeSaves: pendingUbeSaves.size,
     }),
-    getLatestReadings: () =>
-      getLatestReadingsForMachines(Array.from(machineState.values())),
+    getLatestReadings: async () => {
+      const snapshots = Array.from(machineState.values());
+      const rows = await getLatestReadingsForMachines(snapshots);
+      // Attach the live QUAD heartbeat (not cached with the DB rows) for the dashboard cards.
+      const healthByKey = new Map();
+      snapshots.forEach((machine) => {
+        if (!machine?.quadHealth) return;
+        healthByKey.set(String(getCanonicalMachineKey(machine)), machine.quadHealth);
+        if (machine.ip) healthByKey.set(String(machine.ip), machine.quadHealth);
+      });
+      if (!healthByKey.size || !Array.isArray(rows)) return rows;
+      return rows.map((row) => {
+        const health = healthByKey.get(String(row.machine_key || "")) || healthByKey.get(String(row.plc_ip || ""));
+        return health ? { ...row, quad_health: health } : row;
+      });
+    },
     getReadingHistory: async (args = {}) => {
       return getReadingHistory(args);
     },

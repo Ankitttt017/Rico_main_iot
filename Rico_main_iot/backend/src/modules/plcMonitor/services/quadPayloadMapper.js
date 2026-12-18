@@ -67,12 +67,14 @@ function parseQuadTelemetry(input) {
 
   const rawByDevice = new Map();
   const textByDevice = new Map();
+  let badPointCount = 0;
   for (const point of Object.values(payload)) {
     if (!point || typeof point !== "object") continue;
     const device = toDeviceKey(point.address);
     if (!/^[A-Z]+\d+$/.test(device)) continue; // CALC tags are QUAD calculations, not PLC values
     if (!isGoodPoint(point)) {
       rawByDevice.set(device, null);
+      badPointCount += 1;
       continue;
     }
     if (String(point.data_type || "").toLowerCase() === "string") {
@@ -83,6 +85,12 @@ function parseQuadTelemetry(input) {
   }
 
   const shot = message.shot && typeof message.shot === "object" ? message.shot : {};
+  // Shot quality as QUAD saw it: BAD when any PLC read of the shot failed (e.g. the PLC
+  // answered with an empty payload), so the dashboard can flag a QUAD that sends null data.
+  const sentQuality = String(message.quality || "").trim().toUpperCase();
+  const quality = sentQuality === "GOOD" || sentQuality === "BAD"
+    ? sentQuality
+    : badPointCount > 0 ? "BAD" : "GOOD";
   return {
     eventUuid,
     machineId,
@@ -92,6 +100,8 @@ function parseQuadTelemetry(input) {
     plcShotTime: shot.shot_time ? String(shot.shot_time).trim() : null,
     shotResult: shot.result || null,
     partName: cleanText(shot.part_name) || null,
+    quality,
+    badPointCount,
     rawByDevice,
     textByDevice,
   };

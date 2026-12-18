@@ -366,6 +366,48 @@ export default function PlcMonitorStyles() {
           0%, 100% { transform: translateY(0); }
           50% { transform: translateY(-2px); }
         }
+        .quad-heartbeat {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 6px 12px;
+          margin-top: 8px;
+          font-family: var(--mono);
+          font-size: 11px;
+          font-weight: 600;
+          color: var(--text);
+        }
+        .qh-item {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          white-space: nowrap;
+          cursor: default;
+        }
+        .qh-muted { color: var(--muted); font-weight: 500; }
+        .qh-dot {
+          width: 9px;
+          height: 9px;
+          border-radius: 50%;
+          background: var(--faint);
+          flex: 0 0 auto;
+        }
+        .qh-dot.green { background: var(--green); box-shadow: 0 0 0 3px rgba(34,197,94,0.15); }
+        .qh-dot.amber { background: var(--amber); box-shadow: 0 0 0 3px rgba(225,122,0,0.15); }
+        .qh-dot.red { background: #ef4444; box-shadow: 0 0 0 3px rgba(239,68,68,0.18); animation: qhAlert 1s infinite ease-in-out; }
+        .qh-dot.blink { animation: qhBeat 1.6s infinite ease-in-out; }
+        @keyframes qhBeat {
+          0%, 100% { opacity: 1; transform: scale(1); }
+          15% { opacity: 1; transform: scale(1.35); }
+          50% { opacity: 0.45; transform: scale(0.9); }
+        }
+        @keyframes qhAlert {
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.3; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .qh-dot.blink, .qh-dot.red { animation: none; }
+        }
+
         @keyframes waitPulse {
           0%, 100% { opacity: 1; transform: scale(1); }
           50% { opacity: 0.35; transform: scale(0.88); }

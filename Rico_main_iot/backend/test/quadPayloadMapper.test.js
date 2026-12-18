@@ -60,3 +60,20 @@ test("parses gateway status messages", () => {
   assert.deepEqual(parseQuadStatus(Buffer.from('{"status":"OFFLINE"}')), { online: false, gatewayId: null, gatewayIp: null });
   assert.equal(parseQuadStatus('{"status":"rebooting"}'), null);
 });
+
+test("shot quality: QUAD's own value wins, otherwise BAD when any PLC point is BAD", () => {
+  const good = structuredClone(sample);
+  delete good.quality;
+  assert.equal(parseQuadTelemetry(good).quality, "GOOD");
+  assert.equal(parseQuadTelemetry(good).badPointCount, 0);
+
+  const badPoint = structuredClone(good);
+  badPoint.payload.CYCLE_TIME = { ...badPoint.payload.CYCLE_TIME, quality: "BAD", value: null, raw_value: null };
+  const parsed = parseQuadTelemetry(badPoint);
+  assert.equal(parsed.quality, "BAD");
+  assert.equal(parsed.badPointCount, 1);
+
+  const sentBad = structuredClone(sample);
+  sentBad.quality = "bad";
+  assert.equal(parseQuadTelemetry(sentBad).quality, "BAD");
+});

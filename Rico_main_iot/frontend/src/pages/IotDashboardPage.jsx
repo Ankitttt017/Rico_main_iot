@@ -11,6 +11,31 @@ const fmt = (value) => {
   return Number.isFinite(num) ? num.toLocaleString("en-IN") : (value ?? "-");
 };
 
+// QUAD heartbeat badge for a dashboard card (row.quad_health from /plc-monitor/readings/latest).
+const QUAD_BADGE = {
+  green: { cls: "bg-emerald-50 text-emerald-700 border-emerald-200", dot: "bg-emerald-500 animate-pulse" },
+  amber: { cls: "bg-amber-50 text-amber-700 border-amber-200", dot: "bg-amber-500" },
+  red: { cls: "bg-rose-50 text-rose-700 border-rose-200", dot: "bg-rose-500 animate-ping" },
+};
+
+const getQuadBadge = (health) => {
+  if (health.link !== "ONLINE") return { tone: "red", label: "QUAD OFFLINE" };
+  if (health.data === "BAD") return { tone: "red", label: "DATA BAD" };
+  if (health.data === "WARN") return { tone: "amber", label: "1 BAD SHOT" };
+  return { tone: "green", label: "QUAD ONLINE" };
+};
+
+const getQuadTitle = (health) => {
+  const parts = [`QUAD ${health.link.toLowerCase()}`];
+  if (health.data === "BAD" || health.data === "WARN") {
+    parts.push(`${health.consecutiveBad} BAD shot(s) in a row, ${health.lastBadPointCount} PLC value(s) missing`);
+  } else if (health.data === "NO_DATA") {
+    parts.push("no live shot since server start");
+  }
+  if (health.lastShotAt) parts.push(`last shot ${new Date(health.lastShotAt).toLocaleTimeString("en-IN", { hour12: false })}`);
+  return parts.join(" | ");
+};
+
 const IotDashboardPage = ({ onLogout, currentUser }) => {
   const [stats, setStats] = useState({});
   const [machines, setMachines] = useState([]);
@@ -108,6 +133,8 @@ const IotDashboardPage = ({ onLogout, currentUser }) => {
               const online = row.is_online || row.has_data || String(row.status || "").toUpperCase() === "RUNNING";
               const cycleTime = row.cycle_time || row.cycle_time_sec;
               const shotNo = row.shot_number || row.Counter || row.shot_no;
+              const quadHealth = row.quad_health || null;
+              const quadBadge = quadHealth ? getQuadBadge(quadHealth) : null;
               return (
                 <div
                   key={`${row.machine_key || row.machine_name || index}-${index}`}
@@ -124,21 +151,46 @@ const IotDashboardPage = ({ onLogout, currentUser }) => {
                           {row.plc_ip || row.ip_address || "No IP"}
                         </p>
                       </div>
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black tracking-wide border ${
-                          online
-                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                            : "bg-slate-100 text-slate-500 border-slate-200"
-                        }`}
-                      >
+                      {quadBadge ? (
                         <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            online ? "bg-emerald-500 animate-pulse" : "bg-slate-400"
+                          title={getQuadTitle(quadHealth)}
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black tracking-wide border ${QUAD_BADGE[quadBadge.tone].cls}`}
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full ${QUAD_BADGE[quadBadge.tone].dot}`} />
+                          {quadBadge.label}
+                        </span>
+                      ) : (
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black tracking-wide border ${
+                            online
+                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                              : "bg-slate-100 text-slate-500 border-slate-200"
                           }`}
-                        />
-                        {online ? "ONLINE" : "WAITING"}
-                      </span>
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              online ? "bg-emerald-500 animate-pulse" : "bg-slate-400"
+                            }`}
+                          />
+                          {online ? "ONLINE" : "WAITING"}
+                        </span>
+                      )}
                     </div>
+
+                    {quadHealth && (
+                      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-bold text-slate-600" title={getQuadTitle(quadHealth)}>
+                        <span className="inline-flex items-center gap-1">
+                          <span className={`h-1.5 w-1.5 rounded-full ${quadHealth.link === "ONLINE" ? "bg-emerald-500" : "bg-rose-500"}`} />
+                          QUAD {quadHealth.link === "ONLINE" ? "Online" : "Offline"}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className={`h-1.5 w-1.5 rounded-full ${
+                            quadHealth.data === "BAD" ? "bg-rose-500" : quadHealth.data === "WARN" ? "bg-amber-500" : quadHealth.data === "GOOD" ? "bg-emerald-500" : "bg-slate-300"
+                          }`} />
+                          {quadHealth.data === "BAD" ? `Data BAD x${quadHealth.consecutiveBad}` : quadHealth.data === "WARN" ? "1 BAD shot" : quadHealth.data === "GOOD" ? "Data GOOD" : "No shot yet"}
+                        </span>
+                      </div>
+                    )}
 
                     {/* KPI metrics in each card */}
                     <div className="mt-3.5 grid grid-cols-2 gap-2 border-t border-slate-200/60 pt-3">
